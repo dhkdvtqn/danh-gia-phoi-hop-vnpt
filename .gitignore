@@ -1,0 +1,12 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Logo đã nhúng vào src/assets/logo.ts; ảnh gốc PNG không đẩy lên GitHub
+public/assets/aistudio/*.png
+preview-home.png
