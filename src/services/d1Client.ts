@@ -701,11 +701,25 @@ export const d1Client = {
   },
 
   async updateAvatar(userId: string, avatarUrl: string): Promise<boolean> {
-    const user = inMemoryStore.users.find((u) => u.id === userId);
-    if (user) {
-      user.avatarUrl = avatarUrl;
-      await this.saveUser(user);
+    const workerUrl = this.getStoredWorkerUrl();
+    if (!workerUrl) return false;
+    try {
+      const res = await fetch(this.buildUrl('/api/auth/avatar'), {
+        method: 'POST',
+        headers: this.getAuthHeaders(),
+        body: JSON.stringify({ avatarUrl }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        console.error('Lỗi cập nhật avatar lên D1:', json?.error || res.status);
+        return false;
+      }
+      const user = inMemoryStore.users.find((u) => u.id === userId);
+      if (user) user.avatarUrl = avatarUrl;
+      return true;
+    } catch (e) {
+      console.error('Lỗi cập nhật avatar lên D1:', e);
+      return false;
     }
-    return true;
   },
 };

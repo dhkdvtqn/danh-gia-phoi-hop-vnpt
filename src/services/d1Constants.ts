@@ -658,6 +658,21 @@ export default {
         return json({ success: true, message: 'Đổi mật khẩu thành công!' });
       }
 
+      if (pathname === '/api/auth/avatar' && method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        const avatarUrl = typeof body.avatarUrl === 'string' ? body.avatarUrl : '';
+        if (!avatarUrl) {
+          return err('Thiếu ảnh đại diện!', 400);
+        }
+        if (avatarUrl.length > 2000000) {
+          return err('Ảnh đại diện quá lớn (tối đa khoảng 1,5MB)!', 400);
+        }
+        // Chỉ đổi avatar của chính tài khoản đang đăng nhập.
+        await db.prepare("UPDATE users SET avatar_url = ? WHERE id = ?")
+          .bind(avatarUrl, me.id).run();
+        return json({ success: true, message: 'Đã cập nhật ảnh đại diện!' });
+      }
+
       if (pathname === '/api/units' && method === 'POST') {
         const u = await request.json();
         await db.prepare(\`

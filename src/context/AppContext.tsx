@@ -234,7 +234,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateAvatar = async (avatarUrl: string): Promise<boolean> => {
     if (!currentUser) return false;
-    await d1Client.updateAvatar(currentUser.id, avatarUrl);
+    const ok = await d1Client.updateAvatar(currentUser.id, avatarUrl);
+    if (!ok) return false;
     const updated = { ...currentUser, avatarUrl };
     delete updated.passwordHash;
     setCurrentUser(updated);

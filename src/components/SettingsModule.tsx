@@ -87,8 +87,12 @@ export const SettingsModule: React.FC = () => {
     if (!currentUser) return;
     setIsAvatarSubmitting(true);
     try {
-      await updateAvatar(selectedAvatarUrl);
-      setAvatarNotification({ message: 'Đã cập nhật ảnh đại diện trên CSDL D1!', type: 'success' });
+      const ok = await updateAvatar(selectedAvatarUrl);
+      if (ok) {
+        setAvatarNotification({ message: 'Đã cập nhật ảnh đại diện trên CSDL D1!', type: 'success' });
+      } else {
+        setAvatarNotification({ message: 'Chưa lưu được ảnh đại diện lên CSDL, vui lòng thử lại!', type: 'error' });
+      }
     } catch {
       setAvatarNotification({ message: 'Lỗi khi cập nhật avatar', type: 'error' });
     } finally {
