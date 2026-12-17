@@ -24,7 +24,8 @@ import {
   INITIAL_UNITS,
   INITIAL_USERS,
 } from '../constants/initialData';
-import { D1_WORKER_URL, D1_WORKER_PASSWORD } from '../config/d1Config';
+import { D1_WORKER_URL } from '../config/d1Config';
+import { DEFAULT_PASSWORD } from '../constants/initialData';
 
 export interface FullSyncData {
   units: Unit[];
@@ -39,8 +40,11 @@ export interface FullSyncData {
 }
 
 export const D1_CONFIG_KEY = 'vnpt_d1_worker_url';
-export const D1_TOKEN_KEY = 'vnpt_d1_api_token';
-export const D1_LOCAL_STORAGE_BACKUP = 'vnpt_d1_data_store_v2';
+// JWT đăng nhập lưu ở sessionStorage (không lưu dữ liệu nghiệp vụ ở trình duyệt)
+export const AUTH_TOKEN_KEY = 'vnpt_eval_token';
+// Khóa localStorage cũ chứa toàn bộ dữ liệu nghiệp vụ — chỉ còn dùng để dọn dẹp
+const LEGACY_LOCAL_STORAGE_BACKUP = 'vnpt_d1_data_store_v2';
+const LEGACY_TOKEN_KEY = 'vnpt_d1_api_token';
 
 const initialEvaluations: EvaluationRecord[] = [
   {
@@ -107,26 +111,10 @@ const initialEvaluations: EvaluationRecord[] = [
   },
 ];
 
-function loadStoreFromStorage(): FullSyncData {
-  try {
-    const raw = localStorage.getItem(D1_LOCAL_STORAGE_BACKUP);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        return {
-          units: parsed.units?.length ? parsed.units : [...INITIAL_UNITS],
-          users: parsed.users?.length ? parsed.users : [...INITIAL_USERS],
-          campaigns: parsed.campaigns?.length ? parsed.campaigns : [...INITIAL_CAMPAIGNS],
-          criteria: parsed.criteria?.length ? parsed.criteria : [...INITIAL_CRITERIA],
-          targetUnits: parsed.targetUnits?.length ? parsed.targetUnits : [...INITIAL_TARGET_UNITS],
-          evaluatingUnits: parsed.evaluatingUnits?.length ? parsed.evaluatingUnits : [...INITIAL_EVALUATING_UNITS],
-          campaignCriteria: parsed.campaignCriteria?.length ? parsed.campaignCriteria : [...INITIAL_CAMPAIGN_CRITERIA],
-          evaluators: parsed.evaluators?.length ? parsed.evaluators : [...INITIAL_EVALUATORS],
-          evaluations: parsed.evaluations?.length ? parsed.evaluations : [...initialEvaluations],
-        };
-      }
-    }
-  } catch {}
+// Khung dữ liệu trong bộ nhớ trước khi đồng bộ từ D1 (không đọc/ghi
+// localStorage dữ liệu nghiệp vụ nữa; dữ liệu thật chỉ lấy từ Worker sau
+// khi đăng nhập).
+function initialStore(): FullSyncData {
   return {
     units: [...INITIAL_UNITS],
     users: [...INITIAL_USERS],
@@ -140,16 +128,14 @@ function loadStoreFromStorage(): FullSyncData {
   };
 }
 
-function persistStoreToStorage(store: FullSyncData) {
-  try {
-    localStorage.setItem(D1_LOCAL_STORAGE_BACKUP, JSON.stringify(store));
-  } catch (e) {
-    console.warn('Could not persist to localStorage:', e);
-  }
-}
+// Dọn dẹp 1 lần: xóa bản sao dữ liệu nghiệp vụ + khóa dùng chung cũ khỏi
+// localStorage của các phiên bản trước.
+try {
+  localStorage.removeItem(LEGACY_LOCAL_STORAGE_BACKUP);
+  localStorage.removeItem(LEGACY_TOKEN_KEY);
+} catch {}
 
-// In-memory online state fallback when external Worker is not yet reached
-let inMemoryStore: FullSyncData = loadStoreFromStorage();
+let inMemoryStore: FullSyncData = initialStore();
 
 export const d1Client = {
   getStoredWorkerUrl(): string {
@@ -195,37 +181,32 @@ export const d1Client = {
     }
   },
 
-  getStoredToken(): string {
-    const stored = localStorage.getItem(D1_TOKEN_KEY);
-    const envToken =
-      (import.meta.env?.VITE_D1_WORKER_PASSWORD as string) ||
-      (import.meta.env?.VITE_D1_API_TOKEN as string) ||
-      (import.meta.env?.VITE_D1_WORKER_SECRET as string) ||
-      '';
-    return (stored || envToken || D1_WORKER_PASSWORD || 'Vnpt@2026').trim();
-  },
-
-  setStoredToken(token: string) {
-    const clean = token.trim();
-    if (clean) {
-      localStorage.setItem(D1_TOKEN_KEY, clean);
-    } else {
-      localStorage.removeItem(D1_TOKEN_KEY);
+  getAuthToken(): string {
+    try {
+      return sessionStorage.getItem(AUTH_TOKEN_KEY) || '';
+    } catch {
+      return '';
     }
   },
 
+  setAuthToken(token: string) {
+    try {
+      if (token) sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+      else sessionStorage.removeItem(AUTH_TOKEN_KEY);
+    } catch {}
+  },
+
+  clearAuthToken() {
+    try {
+      sessionStorage.removeItem(AUTH_TOKEN_KEY);
+    } catch {}
+  },
+
   getAuthHeaders(): Record<string, string> {
-    const token = this.getStoredToken();
+    const token = this.getAuthToken();
     return {
       'Content-Type': 'application/json',
-      ...(token
-        ? {
-            Authorization: `Bearer ${token}`,
-            'x-api-token': token,
-            'x-api-key': token,
-            'x-worker-password': token,
-          }
-        : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     };
   },
 
@@ -234,68 +215,37 @@ export const d1Client = {
     if (!workerUrl) return '';
     const cleanUrl = workerUrl.replace(/\/+$/, '');
     const cleanPath = path.startsWith('/') ? path : `/${path}`;
-    const token = this.getStoredToken();
-    const separator = cleanPath.includes('?') ? '&' : '?';
-    return token
-      ? `${cleanUrl}${cleanPath}${separator}token=${encodeURIComponent(token)}`
-      : `${cleanUrl}${cleanPath}`;
+    return `${cleanUrl}${cleanPath}`;
   },
 
+  // Kiểm tra kết nối máy chủ qua endpoint health công khai (không cần đăng nhập).
+  // Tham số token giữ lại để tương thích chữ ký cũ nhưng không còn dùng.
   async testConnection(
     workerUrl: string,
-    token?: string
+    _token?: string
   ): Promise<{
     success: boolean;
     latencyMs: number;
     message: string;
     tablesCount?: number;
-    hasSecretProtection?: boolean;
   }> {
     const start = performance.now();
     const cleanUrl = workerUrl.trim().replace(/\/+$/, '');
 
     if (!cleanUrl) {
-      await new Promise((r) => setTimeout(r, 100));
       return {
-        success: true,
+        success: false,
         latencyMs: Math.round(performance.now() - start),
-        message: 'Hệ thống lưu trữ Online D1 (Mô phỏng tức thời) hoạt động bình thường.',
-        tablesCount: 8,
+        message: 'Chưa nhập địa chỉ Cloudflare Worker URL.',
       };
     }
 
-    const testToken = (token !== undefined ? token : this.getStoredToken()).trim();
-
     try {
-      const url = testToken
-        ? `${cleanUrl}/api/health?token=${encodeURIComponent(testToken)}`
-        : `${cleanUrl}/api/health`;
-
-      const res = await fetch(url, {
-        headers: {
-          'Content-Type': 'application/json',
-          ...(testToken
-            ? {
-                Authorization: `Bearer ${testToken}`,
-                'x-api-token': testToken,
-                'x-api-key': testToken,
-                'x-worker-password': testToken,
-              }
-            : {}),
-        },
+      const res = await fetch(`${cleanUrl}/api/health`, {
+        headers: { 'Content-Type': 'application/json' },
       });
-
       const latencyMs = Math.round(performance.now() - start);
       const data = await res.json().catch(() => null);
-
-      if (res.status === 401) {
-        return {
-          success: false,
-          latencyMs,
-          message:
-            'Kết nối Worker thành công nhưng MẬT KHẨU WORKER KHÔNG KHỚP (401 Unauthorized). Vui lòng nhập đúng Mật khẩu/Secret đã đặt trên Cloudflare Worker!',
-        };
-      }
 
       if (res.ok && data?.success) {
         return {
@@ -303,7 +253,6 @@ export const d1Client = {
           latencyMs,
           message: data.message || 'Kết nối Cloudflare D1 thành công!',
           tablesCount: data.tablesCount ?? 8,
-          hasSecretProtection: data.hasSecretProtection,
         };
       }
 
@@ -322,37 +271,23 @@ export const d1Client = {
     }
   },
 
-  async initSchema(workerUrl: string, token?: string): Promise<{ success: boolean; message: string }> {
+  // Khởi tạo schema: lần đầu (chưa có tài khoản nào) không cần đăng nhập;
+  // các lần sau Worker yêu cầu JWT của ADMIN nên gửi kèm token hiện tại.
+  async initSchema(workerUrl: string, _token?: string): Promise<{ success: boolean; message: string }> {
     const cleanUrl = workerUrl.trim().replace(/\/+$/, '');
     if (!cleanUrl) {
-      return { success: true, message: 'Đã xác nhận Schema hợp lệ trên hệ thống!' };
+      return { success: false, message: 'Chưa nhập địa chỉ Cloudflare Worker URL.' };
     }
 
-    const testToken = (token !== undefined ? token : this.getStoredToken()).trim();
-
     try {
-      const url = testToken
-        ? `${cleanUrl}/api/init-schema?token=${encodeURIComponent(testToken)}`
-        : `${cleanUrl}/api/init-schema`;
-
-      const res = await fetch(url, {
+      const res = await fetch(`${cleanUrl}/api/init-schema`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(testToken
-            ? {
-                Authorization: `Bearer ${testToken}`,
-                'x-api-token': testToken,
-                'x-api-key': testToken,
-                'x-worker-password': testToken,
-              }
-            : {}),
-        },
+        headers: this.getAuthHeaders(),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       return {
-        success: !!data.success,
-        message: data.message || data.error || 'Khởi tạo hoàn tất',
+        success: !!data?.success,
+        message: data?.message || data?.error || 'Khởi tạo hoàn tất',
       };
     } catch (err: unknown) {
       return {
@@ -373,9 +308,8 @@ export const d1Client = {
         });
 
         if (res.status === 401) {
-          throw new Error(
-            'Mật khẩu Worker D1 không khớp (401 Unauthorized)! Vui lòng kiểm tra lại mật khẩu đã đặt trên Cloudflare Worker.'
-          );
+          this.clearAuthToken();
+          throw new Error('Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.');
         }
 
         if (!res.ok) {
@@ -396,7 +330,6 @@ export const d1Client = {
             evaluators: json.data.evaluators && json.data.evaluators.length > 0 ? json.data.evaluators : inMemoryStore.evaluators,
             evaluations: json.data.evaluations && json.data.evaluations.length > 0 ? json.data.evaluations : inMemoryStore.evaluations,
           };
-          persistStoreToStorage(inMemoryStore);
           return inMemoryStore;
         }
       } catch (e: unknown) {
@@ -415,7 +348,6 @@ export const d1Client = {
       }
     }
 
-    persistStoreToStorage(inMemoryStore);
     return { ...inMemoryStore };
   },
 
@@ -426,7 +358,6 @@ export const d1Client = {
     } else {
       inMemoryStore.units.push(unit);
     }
-    persistStoreToStorage(inMemoryStore);
 
     const workerUrl = this.getStoredWorkerUrl();
     if (workerUrl) {
@@ -463,25 +394,34 @@ export const d1Client = {
     user: User,
     password?: string
   ): Promise<{ success: boolean; syncedToD1: boolean; error?: string }> {
-    const pwd = password || user.passwordHash || 'Vnpt@2026';
     const idx = inMemoryStore.users.findIndex((u) => u.id === user.id);
+    const isNew = idx < 0;
+    // Không bao giờ giữ mật khẩu/bản băm trong bộ nhớ phía giao diện.
+    const cleanUser: User = { ...user };
+    delete cleanUser.passwordHash;
     if (idx >= 0) {
-      inMemoryStore.users[idx] = { ...user, passwordHash: pwd };
+      inMemoryStore.users[idx] = cleanUser;
     } else {
-      inMemoryStore.users.push({ ...user, passwordHash: pwd });
+      inMemoryStore.users.push(cleanUser);
     }
 
     const workerUrl = this.getStoredWorkerUrl();
     if (workerUrl) {
       try {
+        // Chỉ gửi password khi admin đặt mật khẩu cụ thể hoặc tạo tài khoản
+        // mới (mật khẩu mặc định). Cập nhật thông tin thường không kèm
+        // password để Worker giữ nguyên mật khẩu cũ.
+        const body: Record<string, unknown> = { ...cleanUser };
+        if (password) body.password = password;
+        else if (isNew) body.password = DEFAULT_PASSWORD;
         const res = await fetch(this.buildUrl('/api/users'), {
           method: 'POST',
           headers: this.getAuthHeaders(),
-          body: JSON.stringify({ ...user, password: pwd }),
+          body: JSON.stringify(body),
         });
-        const json = await res.json();
-        if (!res.ok || !json.success) {
-          return { success: true, syncedToD1: false, error: json.error || 'Worker trả về lỗi ' + res.status };
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json?.success) {
+          return { success: true, syncedToD1: false, error: json?.error || 'Worker trả về lỗi ' + res.status };
         }
         return { success: true, syncedToD1: true };
       } catch (e: unknown) {
@@ -554,11 +494,10 @@ export const d1Client = {
       }
     }
 
-    // In-memory update
-    const user = inMemoryStore.users.find((u) => u.id === userId);
-    if (!user) return { success: false, message: 'Người dùng không tồn tại' };
-    user.mustChangePassword = false;
-    return { success: true, message: 'Đổi mật khẩu thành công!' };
+    return {
+      success: false,
+      message: 'Chưa cấu hình địa chỉ máy chủ Cloudflare Worker, không thể đổi mật khẩu.',
+    };
   },
 
   async saveCampaign(campaign: Campaign): Promise<boolean> {
@@ -568,7 +507,6 @@ export const d1Client = {
     } else {
       inMemoryStore.campaigns.push(campaign);
     }
-    persistStoreToStorage(inMemoryStore);
 
     const workerUrl = this.getStoredWorkerUrl();
     if (workerUrl) {
@@ -597,7 +535,6 @@ export const d1Client = {
     inMemoryStore.campaignCriteria = inMemoryStore.campaignCriteria.filter((c) => c.campaignId !== campaignId);
     inMemoryStore.evaluators = inMemoryStore.evaluators.filter((ev) => ev.campaignId !== campaignId);
     inMemoryStore.evaluations = inMemoryStore.evaluations.filter((ev) => ev.campaignId !== campaignId);
-    persistStoreToStorage(inMemoryStore);
 
     const workerUrl = this.getStoredWorkerUrl();
     if (workerUrl) {
@@ -641,7 +578,6 @@ export const d1Client = {
         ...criterionIds.map((cid) => ({ campaignId, criterionId: cid })),
       ];
     }
-    persistStoreToStorage(inMemoryStore);
 
     const workerUrl = this.getStoredWorkerUrl();
     if (workerUrl) {
@@ -684,7 +620,6 @@ export const d1Client = {
     } else {
       inMemoryStore.criteria.push(criterion);
     }
-    persistStoreToStorage(inMemoryStore);
 
     const workerUrl = this.getStoredWorkerUrl();
     if (workerUrl) {
@@ -704,7 +639,6 @@ export const d1Client = {
   async deleteCriterion(id: string): Promise<boolean> {
     inMemoryStore.criteria = inMemoryStore.criteria.filter((c) => c.id !== id);
     inMemoryStore.campaignCriteria = inMemoryStore.campaignCriteria.filter((cc) => cc.criterionId !== id);
-    persistStoreToStorage(inMemoryStore);
 
     const workerUrl = this.getStoredWorkerUrl();
     if (workerUrl) {
@@ -733,7 +667,6 @@ export const d1Client = {
     } else {
       inMemoryStore.evaluations.push(evaluation);
     }
-    persistStoreToStorage(inMemoryStore);
 
     const workerUrl = this.getStoredWorkerUrl();
     if (workerUrl) {
@@ -752,7 +685,6 @@ export const d1Client = {
 
   async deleteEvaluation(id: string): Promise<boolean> {
     inMemoryStore.evaluations = inMemoryStore.evaluations.filter((e) => e.id !== id);
-    persistStoreToStorage(inMemoryStore);
 
     const workerUrl = this.getStoredWorkerUrl();
     if (workerUrl) {

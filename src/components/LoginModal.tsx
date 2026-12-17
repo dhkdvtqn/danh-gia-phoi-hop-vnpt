@@ -16,14 +16,13 @@ import {
   CheckCircle2,
   Settings,
   X,
-  KeyRound,
   Globe,
   Zap,
 } from 'lucide-react';
 import { d1Client } from '../services/d1Client';
 
 export const LoginModal: React.FC = () => {
-  const { login, refreshData, setD1WorkerUrl, testD1Connection } = useApp();
+  const { login, setD1WorkerUrl, testD1Connection } = useApp();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -31,33 +30,35 @@ export const LoginModal: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
 
-  // Modal hỗ trợ cấu hình nhanh URL và Mật khẩu Worker khi có sự cố
+  // Modal hỗ trợ cấu hình nhanh URL Worker khi có sự cố kết nối
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [configUrl, setConfigUrl] = useState(d1Client.getStoredWorkerUrl() || '');
-  const [configToken, setConfigToken] = useState(d1Client.getStoredToken() || '');
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
     success: boolean;
     latencyMs: number;
     message: string;
     tablesCount?: number;
-    hasSecretProtection?: boolean;
   } | null>(null);
 
-  const handleSyncData = async () => {
+  // Kiểm tra kết nối máy chủ (endpoint health công khai). Dữ liệu nghiệp vụ
+  // chỉ đồng bộ sau khi đăng nhập thành công.
+  const handleCheckServer = async () => {
     setIsSyncing(true);
     setSyncStatus(null);
     setError(null);
     try {
-      const data = await refreshData();
+      const res = await testD1Connection(d1Client.getStoredWorkerUrl());
       setSyncStatus({
-        message: `Đã kết nối và đồng bộ thành công ${data.users.length} tài khoản từ CSDL Cloudflare D1!`,
-        type: 'success',
+        message: res.success
+          ? `Máy chủ đang hoạt động (${res.latencyMs}ms). Vui lòng đăng nhập để vào hệ thống.`
+          : `Không kết nối được máy chủ: ${res.message}`,
+        type: res.success ? 'success' : 'error',
       });
     } catch (err: unknown) {
       const msg = (err as Error).message || 'Không thể kết nối máy chủ';
       setSyncStatus({
-        message: `Lỗi kết nối CSDL D1: ${msg}`,
+        message: `Lỗi kết nối máy chủ: ${msg}`,
         type: 'error',
       });
     } finally {
@@ -69,7 +70,7 @@ export const LoginModal: React.FC = () => {
     setIsTesting(true);
     setTestResult(null);
     try {
-      const res = await testD1Connection(configUrl, configToken);
+      const res = await testD1Connection(configUrl);
       setTestResult(res);
     } finally {
       setIsTesting(false);
@@ -78,10 +79,9 @@ export const LoginModal: React.FC = () => {
 
   const handleSaveConfigInModal = async () => {
     setD1WorkerUrl(configUrl);
-    d1Client.setStoredToken(configToken);
     setShowConfigModal(false);
-    // Tự động đồng bộ ngay sau khi lưu
-    handleSyncData();
+    // Kiểm tra kết nối ngay sau khi lưu
+    handleCheckServer();
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -153,13 +153,12 @@ export const LoginModal: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setConfigUrl(d1Client.getStoredWorkerUrl() || '');
-                      setConfigToken(d1Client.getStoredToken() || '');
                       setShowConfigModal(true);
                     }}
                     className="mt-2 inline-flex items-center gap-1 font-semibold text-[#005baa] hover:underline"
                   >
                     <Settings className="w-3 h-3" />
-                    <span>Kiểm tra & Cập nhật URL / Mật khẩu Worker</span>
+                    <span>Kiểm tra & Cập nhật URL Worker</span>
                   </button>
                 )}
               </div>
@@ -216,17 +215,17 @@ export const LoginModal: React.FC = () => {
               )}
             </button>
 
-            {/* Nút Đồng Bộ CSDL D1 theo yêu cầu */}
+            {/* Kiểm tra kết nối máy chủ trước khi đăng nhập */}
             <div className="pt-2">
               <button
                 type="button"
                 disabled={isSyncing || isSubmitting}
-                onClick={handleSyncData}
+                onClick={handleCheckServer}
                 className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-medium transition-all shadow-xs cursor-pointer"
-                title="Bấm nút này khi không đăng nhập được để đồng bộ lại dữ liệu từ CSDL D1"
+                title="Kiểm tra máy chủ Cloudflare Worker có đang hoạt động không"
               >
                 <RefreshCw className={`w-3.5 h-3.5 text-[#005baa] ${isSyncing ? 'animate-spin' : ''}`} />
-                <span>{isSyncing ? 'Đang đồng bộ...' : 'Đồng bộ CSDL D1'}</span>
+                <span>{isSyncing ? 'Đang kiểm tra...' : 'Kiểm tra kết nối máy chủ'}</span>
               </button>
             </div>
 
@@ -244,12 +243,11 @@ export const LoginModal: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setConfigUrl(d1Client.getStoredWorkerUrl() || '');
-                  setConfigToken(d1Client.getStoredToken() || '');
                   setTestResult(null);
                   setShowConfigModal(true);
                 }}
                 className="text-slate-400 hover:text-[#005baa] p-1 rounded hover:bg-slate-100 transition-colors"
-                title="Cài đặt kết nối & Mật khẩu Worker D1"
+                title="Cài đặt kết nối Worker D1"
               >
                 <Settings className="w-3.5 h-3.5" />
               </button>
@@ -258,14 +256,14 @@ export const LoginModal: React.FC = () => {
         </div>
       </div>
 
-      {/* MODAL CẤU HÌNH NHANH URL & MẬT KHẨU WORKER D1 */}
+      {/* MODAL CẤU HÌNH NHANH URL WORKER D1 */}
       {showConfigModal && (
         <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in">
           <div className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
             <div className="bg-[#003875] px-5 py-4 text-white flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Database className="w-5 h-5 text-blue-300" />
-                <h3 className="font-bold text-sm">Cấu Hình Kết Nối Cloudflare D1 & Mật Khẩu Worker</h3>
+                <h3 className="font-bold text-sm">Cấu Hình Kết Nối Cloudflare D1</h3>
               </div>
               <button
                 type="button"
@@ -291,23 +289,6 @@ export const LoginModal: React.FC = () => {
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
                   Định dạng chuẩn: <code className="text-blue-700 bg-blue-50 px-1 py-0.5 rounded">https://tên-worker.subdomain.workers.dev</code>
-                </p>
-              </div>
-
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1 flex items-center gap-1.5">
-                  <KeyRound className="w-3.5 h-3.5 text-amber-600" />
-                  <span>Mật khẩu / Secret cấu hình trên Worker:</span>
-                </label>
-                <input
-                  type="text"
-                  value={configToken}
-                  onChange={(e) => setConfigToken(e.target.value)}
-                  placeholder="Mật khẩu đặt trong Settings -> Variables của Worker (VD: Vnpt@2026)"
-                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#005baa] font-mono"
-                />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Nhập chính xác mật khẩu/secret bạn đã đặt trong phần <strong>Settings &gt; Variables and Secrets</strong> trên Cloudflare Worker.
                 </p>
               </div>
 
@@ -359,7 +340,7 @@ export const LoginModal: React.FC = () => {
                     className="px-4 py-2 rounded-lg bg-[#005baa] hover:bg-[#004b8d] text-white font-semibold flex items-center gap-1.5 shadow-sm cursor-pointer"
                   >
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Lưu & Đồng bộ ngay</span>
+                    <span>Lưu & Kiểm tra kết nối</span>
                   </button>
                 </div>
               </div>

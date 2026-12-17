@@ -5,18 +5,166 @@
  * =========================================================================
  * Yêu cầu:
  * 1. Binding D1 Database tên là 'DB' trong Settings -> Variables -> D1 Bindings
- * 2. (Tùy chọn) Đặt mật khẩu / Secret trong Settings -> Variables and Secrets:
- *    Biến có thể đặt tên là PASSWORD, API_TOKEN, API_KEY, SECRET, AUTH_TOKEN, v.v.
+ * 2. KHÔNG cần đặt mật khẩu/khóa dùng chung cho Worker nữa. Xác thực bằng JWT
+ *    theo từng tài khoản: đăng nhập tại POST /api/auth/login để nhận token,
+ *    các API còn lại gửi kèm header "Authorization: Bearer <token>".
+ * 3. (Tùy chọn) Đặt biến AUTH_SECRET trong Settings -> Variables and Secrets
+ *    để cố định khóa ký JWT. Nếu không đặt, Worker tự sinh khóa ngẫu nhiên
+ *    lần đầu và lưu vào bảng app_config của D1.
  */
+
+// ---------------------------------------------------------------------------
+// Hằng số & tiện ích dùng chung
+// ---------------------------------------------------------------------------
+const DEFAULT_PASSWORD = 'Vnpt@2026';
+const JWT_TTL_SECONDS = 12 * 60 * 60; // 12 giờ
+
+const textEncoder = new TextEncoder();
+
+function bytesToHex(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  return out;
+}
+
+function base64UrlEncode(bytes) {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlDecode(str) {
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (str.length % 4)) % 4);
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function timingSafeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// ---------------------------------------------------------------------------
+// Băm mật khẩu: sha256$<salt hex 16 byte>$<hex SHA-256(salt + ':' + password)>
+// ---------------------------------------------------------------------------
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(text));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+async function hashPassword(password) {
+  const salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  const hash = await sha256Hex(salt + ':' + password);
+  return 'sha256$' + salt + '$' + hash;
+}
+
+// Trả về { ok, isLegacyPlaintext } — plaintext cũ khớp thì ok=true để caller
+// ghi lại bản băm (migration tự động khi đăng nhập/đổi mật khẩu).
+async function verifyPassword(password, stored) {
+  if (typeof stored !== 'string' || stored === '') return { ok: false, isLegacyPlaintext: false };
+  if (stored.startsWith('sha256$')) {
+    const parts = stored.split('$');
+    if (parts.length !== 3) return { ok: false, isLegacyPlaintext: false };
+    const hash = await sha256Hex(parts[1] + ':' + password);
+    return { ok: timingSafeEqual(hash, parts[2]), isLegacyPlaintext: false };
+  }
+  return { ok: timingSafeEqual(String(password), stored), isLegacyPlaintext: true };
+}
+
+// ---------------------------------------------------------------------------
+// JWT HS256 bằng WebCrypto
+// ---------------------------------------------------------------------------
+async function getAuthSecret(env, db) {
+  if (env.AUTH_SECRET) return String(env.AUTH_SECRET);
+  await db.prepare(
+    "CREATE TABLE IF NOT EXISTS app_config (config_key TEXT PRIMARY KEY, config_value TEXT, updated_at TEXT)"
+  ).run();
+  const row = await db.prepare("SELECT config_value FROM app_config WHERE config_key = 'auth_secret'").first();
+  if (row && row.config_value) return row.config_value;
+  const secret = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+  await db.prepare(
+    "INSERT OR IGNORE INTO app_config (config_key, config_value, updated_at) VALUES ('auth_secret', ?, datetime('now'))"
+  ).bind(secret).run();
+  const saved = await db.prepare("SELECT config_value FROM app_config WHERE config_key = 'auth_secret'").first();
+  return saved && saved.config_value ? saved.config_value : secret;
+}
+
+async function importHmacKey(secret) {
+  return crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+}
+
+async function signJwt(env, db, user) {
+  const secret = await getAuthSecret(env, db);
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(textEncoder.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
+  const payload = base64UrlEncode(textEncoder.encode(JSON.stringify({
+    sub: user.id,
+    username: user.username,
+    role: user.role,
+    iat: now,
+    exp: now + JWT_TTL_SECONDS,
+  })));
+  const signingInput = header + '.' + payload;
+  const key = await importHmacKey(secret);
+  const signature = await crypto.subtle.sign('HMAC', key, textEncoder.encode(signingInput));
+  return signingInput + '.' + base64UrlEncode(new Uint8Array(signature));
+}
+
+// Trả payload nếu token hợp lệ (đúng chữ ký, chưa hết hạn), ngược lại null.
+async function verifyJwt(env, db, token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0])));
+    if (header.alg !== 'HS256') return null;
+    const secret = await getAuthSecret(env, db);
+    const key = await importHmacKey(secret);
+    const valid = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      base64UrlDecode(parts[2]),
+      textEncoder.encode(parts[0] + '.' + parts[1])
+    );
+    if (!valid) return null;
+    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[1])));
+    if (!payload.sub || !payload.exp || payload.exp <= Math.floor(Date.now() / 1000)) return null;
+    return payload;
+  } catch (e) {
+    return null;
+  }
+}
 
 export default {
   async fetch(request, env, ctx) {
     const corsHeaders = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-token, x-api-key, x-worker-password',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
       'Access-Control-Max-Age': '86400',
     };
+
+    const json = (data, status = 200) => new Response(JSON.stringify(data), {
+      status,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+    const err = (message, status) => json({ success: false, error: message }, status);
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders });
@@ -24,59 +172,47 @@ export default {
 
     const url = new URL(request.url);
     const pathname = url.pathname;
+    const method = request.method;
     const db = env.DB;
 
     if (!db) {
-      return new Response(JSON.stringify({
-        success: false,
-        error: "Chưa cấu hình D1 Database Binding với biến tên 'DB' trong Settings Worker!"
-      }), {
-        status: 500,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
+      return err("Chưa cấu hình D1 Database Binding với biến tên 'DB' trong Settings Worker!", 500);
     }
 
-    // Kiểm tra Mật khẩu / Secret bảo mật Worker (nếu người dùng có cấu hình trong Settings -> Variables)
-    const configuredSecret = 
-      env.PASSWORD ||
-      env.API_TOKEN ||
-      env.API_KEY ||
-      env.API_SECRET ||
-      env.SECRET ||
-      env.AUTH_TOKEN ||
-      env.TOKEN ||
-      env.WORKER_PASSWORD ||
-      env.ADMIN_PASSWORD ||
-      env.SECRET_KEY ||
-      env.MAT_KHAU;
-
-    // Lấy token / mật khẩu do client gửi lên
-    const authHeader = request.headers.get('Authorization') || '';
-    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
-    const headerToken = request.headers.get('x-api-token') || 
-                        request.headers.get('x-api-key') || 
-                        request.headers.get('x-worker-password') || '';
-    const queryToken = url.searchParams.get('token') || 
-                       url.searchParams.get('key') || 
-                       url.searchParams.get('secret') || 
-                       url.searchParams.get('password') || '';
-
-    const clientToken = (bearerToken || headerToken || queryToken).trim();
-
-    // Nếu Worker có đặt mật khẩu bảo vệ, kiểm tra xác thực đối với các endpoint (trừ OPTIONS đã xử lý ở trên)
-    if (configuredSecret && pathname !== '/api/health' && pathname !== '/') {
-      if (clientToken !== configuredSecret) {
-        return new Response(JSON.stringify({
-          success: false,
-          error: 'Mật khẩu bảo mật Worker không chính xác (401 Unauthorized). Vui lòng cấu hình đúng Mật khẩu/Secret trong giao diện web!'
-        }), {
-          status: 401,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        });
+    // Xác thực JWT (chỉ nhận qua header Authorization: Bearer <token>).
+    // Trả { user } nếu hợp lệ, hoặc { response } là lỗi 401/403 cần trả ngay.
+    const requireAuth = async () => {
+      const authHeader = request.headers.get('Authorization') || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const payload = await verifyJwt(env, db, token);
+      if (!payload) {
+        return { response: err('Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại!', 401) };
       }
-    }
+      let user = null;
+      try {
+        user = await db.prepare("SELECT * FROM users WHERE id = ?").bind(payload.sub).first();
+      } catch (e) {
+        user = null;
+      }
+      if (!user) {
+        return { response: err('Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại!', 401) };
+      }
+      if (user.status === 'LOCKED') {
+        return { response: err('Tài khoản này hiện đang bị khóa!', 403) };
+      }
+      return { user };
+    };
+
+    const isAdminOnlyRoute = () => {
+      if (method === 'POST' && ['/api/units', '/api/users', '/api/users/reset-password', '/api/campaigns', '/api/campaign-config', '/api/evaluators/save-batch', '/api/criteria'].includes(pathname)) return true;
+      if (method === 'DELETE' && ['/api/units/', '/api/users/', '/api/campaigns/', '/api/criteria/'].some((p) => pathname.startsWith(p))) return true;
+      return false;
+    };
 
     try {
+      // ---------------------------------------------------------------------
+      // Endpoint công khai: health + đăng nhập
+      // ---------------------------------------------------------------------
       if (pathname === '/api/health' || pathname === '/') {
         let tablesCount = 0;
         try {
@@ -84,34 +220,86 @@ export default {
           tablesCount = res ? res.count : 0;
         } catch (e) {}
 
-        const hasSecret = !!configuredSecret;
-        const isSecretValid = !configuredSecret || (clientToken === configuredSecret);
-
-        if (hasSecret && !isSecretValid) {
-          return new Response(JSON.stringify({
-            success: false,
-            status: 'AUTH_FAILED',
-            error: 'Mật khẩu truy cập Worker không khớp với mật khẩu đặt trên Cloudflare Worker (401 Unauthorized)',
-            hasSecretProtection: true,
-          }), {
-            status: 401,
-            headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-          });
-        }
-
-        return new Response(JSON.stringify({
+        return json({
           success: true,
           status: 'ONLINE',
           message: 'Kết nối Cloudflare D1 thành công!',
           timestamp: new Date().toISOString(),
           tablesCount,
-          hasSecretProtection: hasSecret
-        }), {
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
       }
 
-      if (pathname === '/api/init-schema' && request.method === 'POST') {
+      if (pathname === '/api/auth/login' && method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        const username = String(body.username || '').trim();
+        const password = String(body.password || '');
+
+        let user = null;
+        try {
+          user = await db.prepare("SELECT * FROM users WHERE username = ?").bind(username).first();
+        } catch (e) {
+          user = null;
+        }
+        // Thông báo chung cho cả sai tên đăng nhập lẫn sai mật khẩu.
+        const check = user ? await verifyPassword(password, user.password_hash) : { ok: false };
+        if (!user || !check.ok) {
+          return err('Tên đăng nhập hoặc mật khẩu không chính xác!', 401);
+        }
+        if (user.status === 'LOCKED') {
+          return err('Tài khoản này hiện đang bị khóa!', 403);
+        }
+
+        // Migration tự động: mật khẩu plaintext cũ -> lưu bản băm.
+        if (check.isLegacyPlaintext) {
+          await db.prepare("UPDATE users SET password_hash = ? WHERE id = ?")
+            .bind(await hashPassword(password), user.id).run();
+        }
+        await db.prepare("UPDATE users SET last_login_at = ? WHERE id = ?").bind(new Date().toISOString(), user.id).run();
+
+        const token = await signJwt(env, db, user);
+        const safeUser = {
+          id: user.id,
+          hrmCode: user.hrm_code,
+          fullName: user.full_name,
+          unitId: user.unit_id,
+          username: user.username,
+          role: user.role,
+          mustChangePassword: !!user.must_change_password,
+          canViewReports: !!user.can_view_reports,
+          avatarUrl: user.avatar_url,
+          status: user.status
+        };
+
+        return json({ success: true, user: safeUser, token });
+      }
+
+      // ---------------------------------------------------------------------
+      // Khởi tạo schema: chỉ ADMIN, trừ bootstrap lần đầu (chưa có user nào)
+      // ---------------------------------------------------------------------
+      if (pathname === '/api/init-schema' && method === 'POST') {
+        let isBootstrap = false;
+        try {
+          const tableRow = await db.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='users'"
+          ).first();
+          if (!tableRow) {
+            isBootstrap = true;
+          } else {
+            const countRow = await db.prepare("SELECT count(*) as c FROM users").first();
+            isBootstrap = !countRow || countRow.c === 0;
+          }
+        } catch (e) {
+          isBootstrap = true;
+        }
+
+        if (!isBootstrap) {
+          const auth = await requireAuth();
+          if (auth.response) return auth.response;
+          if (auth.user.role !== 'ADMIN') {
+            return err('Chỉ quản trị viên (ADMIN) mới được khởi tạo lại CSDL!', 403);
+          }
+        }
+
         const statements = [
           `CREATE TABLE IF NOT EXISTS units (id TEXT PRIMARY KEY, code TEXT UNIQUE, name TEXT, parent_id TEXT, level INTEGER, status TEXT, created_at TEXT)`,
           `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, hrm_code TEXT, full_name TEXT, unit_id TEXT, username TEXT UNIQUE, password_hash TEXT, role TEXT, must_change_password INTEGER, can_view_reports INTEGER, avatar_url TEXT, status TEXT, created_at TEXT, last_login_at TEXT)`,
@@ -129,15 +317,15 @@ export default {
           await db.prepare(sql).run();
         }
 
-        // 1. Seed Admin & initial Users
+        // 1. Seed Admin & initial Users (mật khẩu lưu dạng băm sha256$...)
         await db.prepare(`
           INSERT OR IGNORE INTO users (id, hrm_code, full_name, unit_id, username, password_hash, role, must_change_password, can_view_reports, status, created_at)
-          VALUES ('user-admin', 'HRM-0001', 'Quản trị viên Hệ thống VNPT', 'u-root', 'admin', 'Vnpt@2026', 'ADMIN', 0, 1, 'ACTIVE', datetime('now'))
-        `).run();
+          VALUES ('user-admin', 'HRM-0001', 'Quản trị viên Hệ thống VNPT', 'u-root', 'admin', ?, 'ADMIN', 0, 1, 'ACTIVE', datetime('now'))
+        `).bind(await hashPassword(DEFAULT_PASSWORD)).run();
         await db.prepare(`
           INSERT OR IGNORE INTO users (id, hrm_code, full_name, unit_id, username, password_hash, role, must_change_password, can_view_reports, status, created_at)
-          VALUES ('user-ttkd-1', 'HRM-0101', 'Nguyễn Văn An (TT Kinh Doanh)', 'u-ttkd', 'user_ttkd1', 'Vnpt@123', 'USER', 0, 1, 'ACTIVE', datetime('now'))
-        `).run();
+          VALUES ('user-ttkd-1', 'HRM-0101', 'Nguyễn Văn An (TT Kinh Doanh)', 'u-ttkd', 'user_ttkd1', ?, 'USER', 0, 1, 'ACTIVE', datetime('now'))
+        `).bind(await hashPassword('Vnpt@123')).run();
 
         // 2. Seed initial Units
         const seedUnits = [
@@ -192,12 +380,22 @@ export default {
           await db.prepare("INSERT OR IGNORE INTO campaign_criteria (campaign_id, criterion_id) VALUES ('camp-q1-2026', ?)").bind(cid).run();
         }
 
-        return new Response(JSON.stringify({ success: true, message: 'Khởi tạo D1 Schema & dữ liệu mẫu VNPT thành công!' }), {
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        });
+        return json({ success: true, message: 'Khởi tạo D1 Schema & dữ liệu mẫu VNPT thành công!' });
       }
 
-      if (pathname === '/api/sync/all' && request.method === 'GET') {
+      // ---------------------------------------------------------------------
+      // Các endpoint còn lại: bắt buộc đăng nhập (JWT hợp lệ)
+      // ---------------------------------------------------------------------
+      const auth = await requireAuth();
+      if (auth.response) return auth.response;
+      const me = auth.user;
+      const isAdmin = me.role === 'ADMIN';
+
+      if (isAdminOnlyRoute() && !isAdmin) {
+        return err('Chỉ quản trị viên (ADMIN) mới được thực hiện thao tác này!', 403);
+      }
+
+      if (pathname === '/api/sync/all' && method === 'GET') {
         // Auto-seed criteria if table is empty
         try {
           const critCountRes = await db.prepare("SELECT count(*) as c FROM criteria").first();
@@ -252,7 +450,7 @@ export default {
           updatedAt: e.updated_at
         }));
 
-        return new Response(JSON.stringify({
+        return json({
           success: true,
           data: {
             units,
@@ -265,118 +463,88 @@ export default {
             evaluators,
             evaluations
           }
-        }), {
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
       }
 
-      if (pathname === '/api/auth/login' && request.method === 'POST') {
-        const body = await request.json();
-        const { username, password } = body;
-
-        const user = await db.prepare("SELECT * FROM users WHERE username = ?").bind(username).first();
-        if (!user) {
-          return new Response(JSON.stringify({ success: false, error: 'Tên đăng nhập không tồn tại!' }), {
-            status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-          });
-        }
-
-        if (user.status === 'LOCKED') {
-          return new Response(JSON.stringify({ success: false, error: 'Tài khoản này hiện đang bị khóa!' }), {
-            status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-          });
-        }
-
-        if (user.password_hash !== password) {
-          return new Response(JSON.stringify({ success: false, error: 'Mật khẩu không chính xác!' }), {
-            status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-          });
-        }
-
-        await db.prepare("UPDATE users SET last_login_at = ? WHERE id = ?").bind(new Date().toISOString(), user.id).run();
-
-        const safeUser = {
-          id: user.id,
-          hrmCode: user.hrm_code,
-          fullName: user.full_name,
-          unitId: user.unit_id,
-          username: user.username,
-          role: user.role,
-          mustChangePassword: !!user.must_change_password,
-          canViewReports: !!user.can_view_reports,
-          avatarUrl: user.avatar_url,
-          status: user.status
-        };
-
-        return new Response(JSON.stringify({ success: true, user: safeUser }), {
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        });
-      }
-
-      if (pathname === '/api/auth/change-password' && request.method === 'POST') {
-        const body = await request.json();
+      if (pathname === '/api/auth/change-password' && method === 'POST') {
+        const body = await request.json().catch(() => ({}));
         const { userId, oldPassword, newPassword } = body;
+
+        // Chỉ đổi mật khẩu cho chính mình; ADMIN đổi hộ được nhưng vẫn phải
+        // đúng mật khẩu cũ của tài khoản đó.
+        if (userId !== me.id && !isAdmin) {
+          return err('Chỉ được đổi mật khẩu cho chính tài khoản của mình!', 403);
+        }
+        if (!oldPassword) {
+          return err('Vui lòng nhập mật khẩu cũ!', 400);
+        }
+        if (!newPassword || String(newPassword).length < 6) {
+          return err('Mật khẩu mới phải có tối thiểu 6 ký tự!', 400);
+        }
+        if (newPassword === DEFAULT_PASSWORD) {
+          return err('Mật khẩu mới không được trùng mật khẩu mặc định!', 400);
+        }
 
         const user = await db.prepare("SELECT * FROM users WHERE id = ?").bind(userId).first();
         if (!user) {
-          return new Response(JSON.stringify({ success: false, error: 'Không tìm thấy người dùng!' }), {
-            status: 404, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-          });
+          return err('Không tìm thấy người dùng!', 404);
         }
 
-        if (oldPassword && user.password_hash !== oldPassword) {
-          return new Response(JSON.stringify({ success: false, error: 'Mật khẩu cũ không chính xác!' }), {
-            status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-          });
+        const check = await verifyPassword(String(oldPassword), user.password_hash);
+        if (!check.ok) {
+          return err('Mật khẩu cũ không chính xác!', 400);
         }
 
-        await db.prepare("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?").bind(newPassword, userId).run();
+        await db.prepare("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?")
+          .bind(await hashPassword(String(newPassword)), userId).run();
 
-        return new Response(JSON.stringify({ success: true, message: 'Đổi mật khẩu thành công!' }), {
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        });
+        return json({ success: true, message: 'Đổi mật khẩu thành công!' });
       }
 
-      if (pathname === '/api/units' && request.method === 'POST') {
+      if (pathname === '/api/units' && method === 'POST') {
         const u = await request.json();
         await db.prepare(`
           INSERT INTO units (id, code, name, parent_id, level, status, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET code=excluded.code, name=excluded.name, parent_id=excluded.parent_id, level=excluded.level, status=excluded.status
         `).bind(u.id, u.code, u.name, u.parentId || null, u.level || 1, u.status || 'ACTIVE', u.createdAt || new Date().toISOString()).run();
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return json({ success: true });
       }
 
-      if (pathname.startsWith('/api/units/') && request.method === 'DELETE') {
+      if (pathname.startsWith('/api/units/') && method === 'DELETE') {
         const id = pathname.split('/').pop();
         await db.prepare("DELETE FROM units WHERE id = ?").bind(id).run();
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return json({ success: true });
       }
 
-      if (pathname === '/api/users' && request.method === 'POST') {
+      if (pathname === '/api/users' && method === 'POST') {
         const u = await request.json();
-        const pwd = u.password || 'Vnpt@2026';
+        // Có gửi password thì băm và cập nhật; không gửi thì giữ nguyên
+        // mật khẩu cũ khi cập nhật, tài khoản mới dùng mật khẩu mặc định.
+        const hasPassword = typeof u.password === 'string' && u.password.length > 0;
+        const pwdHash = await hashPassword(hasPassword ? u.password : DEFAULT_PASSWORD);
         await db.prepare(`
           INSERT INTO users (id, hrm_code, full_name, unit_id, username, password_hash, role, must_change_password, can_view_reports, avatar_url, status, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET hrm_code=excluded.hrm_code, full_name=excluded.full_name, unit_id=excluded.unit_id, username=excluded.username, role=excluded.role, must_change_password=excluded.must_change_password, can_view_reports=excluded.can_view_reports, avatar_url=excluded.avatar_url, status=excluded.status
-        `).bind(u.id, u.hrmCode, u.fullName, u.unitId, u.username, pwd, u.role || 'USER', u.mustChangePassword ? 1 : 0, u.canViewReports ? 1 : 0, u.avatarUrl || null, u.status || 'ACTIVE', u.createdAt || new Date().toISOString()).run();
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+          ON CONFLICT(id) DO UPDATE SET hrm_code=excluded.hrm_code, full_name=excluded.full_name, unit_id=excluded.unit_id, username=excluded.username, role=excluded.role, must_change_password=excluded.must_change_password, can_view_reports=excluded.can_view_reports, avatar_url=excluded.avatar_url, status=excluded.status${hasPassword ? ', password_hash=excluded.password_hash' : ''}
+        `).bind(u.id, u.hrmCode, u.fullName, u.unitId, u.username, pwdHash, u.role || 'USER', u.mustChangePassword ? 1 : 0, u.canViewReports ? 1 : 0, u.avatarUrl || null, u.status || 'ACTIVE', u.createdAt || new Date().toISOString()).run();
+        return json({ success: true });
       }
 
-      if (pathname.startsWith('/api/users/reset-password') && request.method === 'POST') {
+      if (pathname.startsWith('/api/users/reset-password') && method === 'POST') {
         const { userId } = await request.json();
-        await db.prepare("UPDATE users SET password_hash = 'Vnpt@2026', must_change_password = 1 WHERE id = ?").bind(userId).run();
-        return new Response(JSON.stringify({ success: true, message: 'Đã reset mật khẩu về Vnpt@2026!' }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        await db.prepare("UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?")
+          .bind(await hashPassword(DEFAULT_PASSWORD), userId).run();
+        return json({ success: true, message: 'Đã reset mật khẩu về Vnpt@2026!' });
       }
 
-      if (pathname.startsWith('/api/users/') && request.method === 'DELETE') {
+      if (pathname.startsWith('/api/users/') && method === 'DELETE') {
         const id = pathname.split('/').pop();
         await db.prepare("DELETE FROM users WHERE id = ?").bind(id).run();
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return json({ success: true });
       }
 
-      if (pathname === '/api/campaigns' && request.method === 'POST') {
+      if (pathname === '/api/campaigns' && method === 'POST') {
         const c = await request.json();
         try {
           await db.prepare("ALTER TABLE campaigns ADD COLUMN low_score_threshold INTEGER DEFAULT 6").run();
@@ -393,10 +561,10 @@ export default {
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET code=excluded.code, name=excluded.name, period_type=excluded.period_type, period_value=excluded.period_value, start_date=excluded.start_date, end_date=excluded.end_date, is_locked=excluded.is_locked, description=excluded.description, low_score_threshold=excluded.low_score_threshold, min_reason_length=excluded.min_reason_length, require_reason=excluded.require_reason
         `).bind(c.id, c.code, c.name, c.periodType, c.periodValue, c.startDate, c.endDate, c.isLocked ? 1 : 0, c.description || '', c.createdAt || new Date().toISOString(), c.lowScoreThreshold ?? 6, c.minReasonLength ?? 50, c.requireReason !== false ? 1 : 0).run();
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return json({ success: true });
       }
 
-      if (pathname.startsWith('/api/campaigns/') && request.method === 'DELETE') {
+      if (pathname.startsWith('/api/campaigns/') && method === 'DELETE') {
         const id = pathname.split('/').pop();
         await db.prepare("DELETE FROM campaigns WHERE id = ?").bind(id).run();
         await db.prepare("DELETE FROM campaign_target_units WHERE campaign_id = ?").bind(id).run();
@@ -404,36 +572,52 @@ export default {
         await db.prepare("DELETE FROM campaign_criteria WHERE campaign_id = ?").bind(id).run();
         await db.prepare("DELETE FROM campaign_evaluators WHERE campaign_id = ?").bind(id).run();
         await db.prepare("DELETE FROM evaluations WHERE campaign_id = ?").bind(id).run();
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return json({ success: true });
       }
 
-      if (pathname === '/api/evaluations' && request.method === 'POST') {
+      if (pathname === '/api/evaluations' && method === 'POST') {
         const ev = await request.json();
+        // Người dùng thường chỉ lưu phiếu của chính mình; ADMIN lưu hộ được.
+        if (!isAdmin && ev.evaluatorId !== me.id) {
+          return err('Chỉ được lưu phiếu đánh giá của chính mình!', 403);
+        }
+        if (!isAdmin && ev.id) {
+          const existing = await db.prepare("SELECT evaluator_id FROM evaluations WHERE id = ?").bind(ev.id).first();
+          if (existing && existing.evaluator_id !== me.id) {
+            return err('Chỉ được sửa phiếu đánh giá của chính mình!', 403);
+          }
+        }
         await db.prepare(`
           INSERT INTO evaluations (id, campaign_id, evaluator_id, evaluator_unit_id, target_unit_id, scores_json, average_score, status, submitted_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET scores_json=excluded.scores_json, average_score=excluded.average_score, status=excluded.status, submitted_at=excluded.submitted_at, updated_at=excluded.updated_at
         `).bind(ev.id, ev.campaignId, ev.evaluatorId, ev.evaluatorUnitId, ev.targetUnitId, JSON.stringify(ev.scores), ev.averageScore, ev.status || 'SUBMITTED', ev.submittedAt || new Date().toISOString(), new Date().toISOString()).run();
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return json({ success: true });
       }
 
-      if (pathname.startsWith('/api/evaluations/') && request.method === 'DELETE') {
+      if (pathname.startsWith('/api/evaluations/') && method === 'DELETE') {
         const id = pathname.split('/').pop();
+        if (!isAdmin) {
+          const existing = await db.prepare("SELECT evaluator_id FROM evaluations WHERE id = ?").bind(id).first();
+          if (existing && existing.evaluator_id !== me.id) {
+            return err('Chỉ được xóa phiếu đánh giá của chính mình!', 403);
+          }
+        }
         await db.prepare("DELETE FROM evaluations WHERE id = ?").bind(id).run();
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return json({ success: true });
       }
 
-      if (pathname === '/api/evaluators/save-batch' && request.method === 'POST') {
+      if (pathname === '/api/evaluators/save-batch' && method === 'POST') {
         const { campaignId, evaluators } = await request.json();
         await db.prepare("DELETE FROM campaign_evaluators WHERE campaign_id = ?").bind(campaignId).run();
         for (const ev of evaluators) {
           await db.prepare(`INSERT INTO campaign_evaluators (campaign_id, user_id, unit_id, assigned_at) VALUES (?, ?, ?, ?)`)
             .bind(campaignId, ev.userId, ev.unitId, ev.assignedAt || new Date().toISOString()).run();
         }
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return json({ success: true });
       }
 
-      if (pathname === '/api/campaign-config' && request.method === 'POST') {
+      if (pathname === '/api/campaign-config' && method === 'POST') {
         const { campaignId, targetUnitIds, evaluatingUnitIds, criterionIds, evaluators } = await request.json();
 
         if (Array.isArray(targetUnitIds)) {
@@ -464,33 +648,29 @@ export default {
           }
         }
 
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return json({ success: true });
       }
 
-      if (pathname === '/api/criteria' && request.method === 'POST') {
+      if (pathname === '/api/criteria' && method === 'POST') {
         const c = await request.json();
         await db.prepare(`
           INSERT INTO criteria (id, code, name, description, weight, min_score, max_score, order_index)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET code=excluded.code, name=excluded.name, description=excluded.description, weight=excluded.weight, min_score=excluded.min_score, max_score=excluded.max_score, order_index=excluded.order_index
         `).bind(c.id, c.code, c.name, c.description || '', c.weight || 1, c.minScore || 1, c.maxScore || 10, c.orderIndex || 1).run();
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return json({ success: true });
       }
 
-      if (pathname.startsWith('/api/criteria/') && request.method === 'DELETE') {
+      if (pathname.startsWith('/api/criteria/') && method === 'DELETE') {
         const id = pathname.split('/').pop();
         await db.prepare("DELETE FROM criteria WHERE id = ?").bind(id).run();
         await db.prepare("DELETE FROM campaign_criteria WHERE criterion_id = ?").bind(id).run();
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return json({ success: true });
       }
 
-      return new Response(JSON.stringify({ error: 'Endpoint không tồn tại' }), {
-        status: 404, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
+      return json({ error: 'Endpoint không tồn tại' }, 404);
     } catch (err) {
-      return new Response(JSON.stringify({ success: false, error: err.message || 'Lỗi xử lý Cloudflare D1' }), {
-        status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
+      return err(err.message || 'Lỗi xử lý Cloudflare D1', 500);
     }
   }
 };

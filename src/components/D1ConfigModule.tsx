@@ -26,13 +26,11 @@ import {
   CLOUDFLARE_WORKER_CODE,
   D1_SQL_SCHEMA,
 } from '../services/d1Constants';
-import { d1Client } from '../services/d1Client';
 
 export const D1ConfigModule: React.FC = () => {
   const { d1Status, setD1WorkerUrl, testD1Connection, initD1Schema, refreshData } = useApp();
 
   const [workerUrl, setWorkerUrlInput] = useState(d1Status.workerUrl || '');
-  const [apiToken, setApiTokenInput] = useState(d1Client.getStoredToken() || '');
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
     success: boolean;
@@ -51,11 +49,10 @@ export const D1ConfigModule: React.FC = () => {
     setIsTesting(true);
     setTestResult(null);
     try {
-      const res = await testD1Connection(workerUrl, apiToken);
+      const res = await testD1Connection(workerUrl);
       setTestResult(res);
       if (res.success) {
         setD1WorkerUrl(workerUrl);
-        d1Client.setStoredToken(apiToken);
       }
     } finally {
       setIsTesting(false);
@@ -64,14 +61,13 @@ export const D1ConfigModule: React.FC = () => {
 
   const handleSaveConfig = () => {
     setD1WorkerUrl(workerUrl);
-    d1Client.setStoredToken(apiToken);
     handleTestConnection();
   };
 
   const handleInitSchema = async () => {
     setIsTesting(true);
     try {
-      const res = await initD1Schema(workerUrl, apiToken);
+      const res = await initD1Schema(workerUrl);
       alert(res.message);
       await refreshData();
     } finally {
@@ -224,20 +220,10 @@ export const D1ConfigModule: React.FC = () => {
                 </p>
               </div>
 
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Mật khẩu bảo mật Worker / Secret Key (Nêu đồng chí có đặt mật khẩu trên Worker)
-                </label>
-                <input
-                  type="text"
-                  value={apiToken}
-                  onChange={(e) => setApiTokenInput(e.target.value)}
-                  placeholder="Nhập mật khẩu/secret đã đặt trong Worker Settings -> Variables (VD: Vnpt@2026)"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#005baa] font-mono text-xs"
-                />
-                <p className="text-[11px] text-slate-400 mt-1">
-                  Khớp với biến <code className="text-amber-700 font-mono">PASSWORD</code> hoặc <code className="text-amber-700 font-mono">API_TOKEN</code> / <code className="text-amber-700 font-mono">SECRET</code> đã cấu hình trên Cloudflare Worker.
-                </p>
+              <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-blue-900 leading-relaxed">
+                Xác thực bằng tài khoản cá nhân (JWT): không còn mật khẩu/khóa dùng
+                chung của Worker. Nút khởi tạo bảng yêu cầu tài khoản ADMIN đã đăng
+                nhập (trừ lần khởi tạo đầu tiên khi chưa có tài khoản nào).
               </div>
 
               {/* Action buttons */}

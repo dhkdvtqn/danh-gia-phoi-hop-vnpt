@@ -16,7 +16,6 @@ import {
   User,
 } from '../types';
 import { d1Client, FullSyncData } from '../services/d1Client';
-import { DEFAULT_PASSWORD } from '../constants/initialData';
 
 interface AppContextType {
   currentUser: User | null;
@@ -109,10 +108,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setEvaluations(data.evaluations);
 
       // Keep current user updated
-      if (currentUser) {
-        const freshUser = data.users.find((u) => u.id === currentUser.id);
+      const savedId = currentUser?.id || (() => {
+        try {
+          return JSON.parse(sessionStorage.getItem('vnpt_auth_user') || 'null')?.id;
+        } catch {
+          return null;
+        }
+      })();
+      if (savedId) {
+        const freshUser = data.users.find((u) => u.id === savedId);
         if (freshUser) {
-          setCurrentUser(freshUser);
+          const cleanUser = { ...freshUser };
+          delete cleanUser.passwordHash;
+          setCurrentUser(cleanUser);
+          sessionStorage.setItem('vnpt_auth_user', JSON.stringify(cleanUser));
         }
       }
 
@@ -136,91 +145,86 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [currentUser]);
 
-  // Initial load
+  // Initial load: chỉ đồng bộ dữ liệu khi đã có phiên đăng nhập (JWT + user
+  // trong sessionStorage). Chưa đăng nhập thì để màn hình đăng nhập, không
+  // tải dữ liệu nghiệp vụ trước.
   useEffect(() => {
-    refreshData()
-      .catch((err) => {
-        console.warn('Khởi tạo ban đầu với dữ liệu hiện tại (Worker chưa phản hồi):', err.message);
-      })
-      .finally(() => {
-        const savedUserJson = sessionStorage.getItem('vnpt_auth_user');
-        if (savedUserJson) {
-          try {
-            const user = JSON.parse(savedUserJson);
-            setCurrentUser(user);
-          } catch {
-            // ignore
-          }
-        }
-      });
+    const savedUserJson = sessionStorage.getItem('vnpt_auth_user');
+    const token = d1Client.getAuthToken();
+    if (!token || !savedUserJson) {
+      setIsLoading(false);
+      return;
+    }
+    try {
+      const savedUser = JSON.parse(savedUserJson);
+      delete savedUser.passwordHash;
+      setCurrentUser(savedUser);
+    } catch {
+      // ignore
+    }
+    refreshData().catch((err) => {
+      console.warn('Không đồng bộ được dữ liệu khi khởi tạo:', err.message);
+      if (String(err.message || '').includes('Phiên đăng nhập đã hết hạn')) {
+        setCurrentUser(null);
+        sessionStorage.removeItem('vnpt_auth_user');
+        d1Client.clearAuthToken();
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const login = async (username: string, password: string): Promise<{ success: boolean; error?: string }> => {
-    // 1. ALWAYS pull fresh data from D1 before checking credentials
-    let latestUsers = users;
-    try {
-      const freshData = await refreshData();
-      latestUsers = freshData.users;
-    } catch (e) {
-      console.warn('Lỗi auto-sync trước khi login:', e);
-    }
-
     const workerUrl = d1Client.getStoredWorkerUrl();
-    if (workerUrl) {
-      try {
-        const res = await fetch(d1Client.buildUrl('/api/auth/login'), {
-          method: 'POST',
-          headers: d1Client.getAuthHeaders(),
-          body: JSON.stringify({ username: username.trim(), password }),
-        });
-        const data = await res.json().catch(() => null);
-        if (res.ok && data?.success && data?.user) {
-          setCurrentUser(data.user);
-          sessionStorage.setItem('vnpt_auth_user', JSON.stringify(data.user));
-          await refreshData().catch(() => {});
-          return { success: true };
-        }
-        if (data?.error && data.error !== 'Tên đăng nhập không tồn tại!') {
-          return { success: false, error: data.error };
-        }
-      } catch (err: unknown) {
-        console.warn('Worker login failed, checking active online list', err);
-      }
-    }
-
-    // Direct check against freshly synced users list
-    const found = latestUsers.find((u) => u.username.toLowerCase() === username.trim().toLowerCase());
-    if (!found) {
+    if (!workerUrl) {
       return {
         success: false,
-        error: `Tên đăng nhập "${username}" không tồn tại trong hệ thống! Vui lòng bấm nút "Đồng bộ CSDL D1" bên dưới để cập nhật lại dữ liệu từ hệ thống.`,
+        error: 'Chưa cấu hình địa chỉ máy chủ Cloudflare Worker. Vui lòng kiểm tra cấu hình kết nối!',
       };
     }
-    if (found.status === 'LOCKED') {
-      return { success: false, error: 'Tài khoản của bạn đã bị khóa. Vui lòng liên hệ Admin!' };
+
+    let data: { success?: boolean; error?: string; user?: User; token?: string } | null = null;
+    try {
+      const res = await fetch(d1Client.buildUrl('/api/auth/login'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: username.trim(), password }),
+      });
+      data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success || !data?.user || !data?.token) {
+        return {
+          success: false,
+          error: data?.error || 'Tên đăng nhập hoặc mật khẩu không chính xác!',
+        };
+      }
+    } catch (err: unknown) {
+      console.warn('Không kết nối được Worker khi đăng nhập:', err);
+      return {
+        success: false,
+        error: 'Không thể kết nối đến máy chủ. Vui lòng kiểm tra kết nối mạng và địa chỉ Worker!',
+      };
     }
 
-    // Default password check: if newly created or reset, pwd is DEFAULT_PASSWORD
-    const validPwd = password === DEFAULT_PASSWORD || password === (found.passwordHash || DEFAULT_PASSWORD);
-    if (!validPwd) {
-      return { success: false, error: 'Mật khẩu không chính xác! Vui lòng kiểm tra lại.' };
-    }
-
-    setCurrentUser(found);
-    sessionStorage.setItem('vnpt_auth_user', JSON.stringify(found));
+    const cleanUser = { ...data.user };
+    delete cleanUser.passwordHash;
+    d1Client.setAuthToken(data.token);
+    setCurrentUser(cleanUser);
+    sessionStorage.setItem('vnpt_auth_user', JSON.stringify(cleanUser));
+    await refreshData().catch(() => {});
     return { success: true };
   };
 
   const logout = () => {
     setCurrentUser(null);
     sessionStorage.removeItem('vnpt_auth_user');
+    d1Client.clearAuthToken();
   };
 
   const changePassword = async (oldPwd: string, newPwd: string): Promise<{ success: boolean; message: string }> => {
     if (!currentUser) return { success: false, message: 'Chưa đăng nhập' };
     const res = await d1Client.changePassword(currentUser.id, oldPwd, newPwd);
     if (res.success) {
-      const updatedUser: User = { ...currentUser, mustChangePassword: false, passwordHash: newPwd };
+      const updatedUser: User = { ...currentUser, mustChangePassword: false };
+      delete updatedUser.passwordHash;
       setCurrentUser(updatedUser);
       sessionStorage.setItem('vnpt_auth_user', JSON.stringify(updatedUser));
       await refreshData();
@@ -232,6 +236,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!currentUser) return false;
     await d1Client.updateAvatar(currentUser.id, avatarUrl);
     const updated = { ...currentUser, avatarUrl };
+    delete updated.passwordHash;
     setCurrentUser(updated);
     sessionStorage.setItem('vnpt_auth_user', JSON.stringify(updated));
     await refreshData();
