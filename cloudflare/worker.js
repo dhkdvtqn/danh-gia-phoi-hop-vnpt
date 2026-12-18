@@ -254,6 +254,12 @@ export default {
           await db.prepare("UPDATE users SET password_hash = ? WHERE id = ?")
             .bind(await hashPassword(password), user.id).run();
         }
+        // Tài khoản còn dùng mật khẩu mặc định/mẫu (kể cả admin seed cũ
+        // must_change_password=0) thì bắt đổi mật khẩu trước khi dùng API.
+        if (password === DEFAULT_PASSWORD || password === 'Vnpt@123') {
+          user.must_change_password = 1;
+          await db.prepare("UPDATE users SET must_change_password = 1 WHERE id = ?").bind(user.id).run();
+        }
         await db.prepare("UPDATE users SET last_login_at = ? WHERE id = ?").bind(new Date().toISOString(), user.id).run();
 
         const token = await signJwt(env, db, user);
@@ -298,6 +304,9 @@ export default {
           if (auth.user.role !== 'ADMIN') {
             return err('Chỉ quản trị viên (ADMIN) mới được khởi tạo lại CSDL!', 403);
           }
+          if (auth.user.must_change_password) {
+            return err('Tài khoản đang dùng mật khẩu mặc định. Vui lòng đổi mật khẩu trước khi sử dụng hệ thống!', 403);
+          }
         }
 
         const statements = [
@@ -317,15 +326,12 @@ export default {
           await db.prepare(sql).run();
         }
 
-        // 1. Seed Admin & initial Users (mật khẩu lưu dạng băm sha256$...)
+        // 1. Seed Admin (mật khẩu mặc định lưu dạng băm, bắt đổi lần đầu).
+        // Không seed tài khoản mẫu nữa.
         await db.prepare(`
           INSERT OR IGNORE INTO users (id, hrm_code, full_name, unit_id, username, password_hash, role, must_change_password, can_view_reports, status, created_at)
-          VALUES ('user-admin', 'HRM-0001', 'Quản trị viên Hệ thống VNPT', 'u-root', 'admin', ?, 'ADMIN', 0, 1, 'ACTIVE', datetime('now'))
+          VALUES ('user-admin', 'HRM-0001', 'Quản trị viên Hệ thống VNPT', 'u-root', 'admin', ?, 'ADMIN', 1, 1, 'ACTIVE', datetime('now'))
         `).bind(await hashPassword(DEFAULT_PASSWORD)).run();
-        await db.prepare(`
-          INSERT OR IGNORE INTO users (id, hrm_code, full_name, unit_id, username, password_hash, role, must_change_password, can_view_reports, status, created_at)
-          VALUES ('user-ttkd-1', 'HRM-0101', 'Nguyễn Văn An (TT Kinh Doanh)', 'u-ttkd', 'user_ttkd1', ?, 'USER', 0, 1, 'ACTIVE', datetime('now'))
-        `).bind(await hashPassword('Vnpt@123')).run();
 
         // 2. Seed initial Units
         const seedUnits = [
@@ -390,6 +396,11 @@ export default {
       if (auth.response) return auth.response;
       const me = auth.user;
       const isAdmin = me.role === 'ADMIN';
+
+      // Còn mật khẩu mặc định thì chỉ được đổi mật khẩu, chưa dùng API khác.
+      if (me.must_change_password && pathname !== '/api/auth/change-password') {
+        return err('Tài khoản đang dùng mật khẩu mặc định. Vui lòng đổi mật khẩu trước khi sử dụng hệ thống!', 403);
+      }
 
       if (isAdminOnlyRoute() && !isAdmin) {
         return err('Chỉ quản trị viên (ADMIN) mới được thực hiện thao tác này!', 403);
