@@ -25,6 +25,7 @@ export const LoginModal: React.FC = () => {
   const { login, setD1WorkerUrl, testD1Connection } = useApp();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [remember, setRemember] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -90,7 +91,7 @@ export const LoginModal: React.FC = () => {
     setSyncStatus(null);
     setIsSubmitting(true);
     try {
-      const res = await login(username, password);
+      const res = await login(username, password, remember);
       if (!res.success) {
         setError(res.error || 'Đăng nhập không thành công');
       }
@@ -199,6 +200,16 @@ export const LoginModal: React.FC = () => {
                 />
               </div>
             </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={remember}
+                onChange={(e) => setRemember(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 accent-[#005baa] cursor-pointer"
+              />
+              <span>Lưu đăng nhập trên máy này (30 ngày)</span>
+            </label>
 
             <button
               type="submit"

@@ -40,8 +40,9 @@ export interface FullSyncData {
 }
 
 export const D1_CONFIG_KEY = 'vnpt_d1_worker_url';
-// JWT đăng nhập lưu ở sessionStorage (không lưu dữ liệu nghiệp vụ ở trình duyệt)
+// JWT đăng nhập: sessionStorage, hoặc localStorage khi tích "Lưu đăng nhập"
 export const AUTH_TOKEN_KEY = 'vnpt_eval_token';
+export const AUTH_USER_KEY = 'vnpt_auth_user';
 // Khóa localStorage cũ chứa toàn bộ dữ liệu nghiệp vụ — chỉ còn dùng để dọn dẹp
 const LEGACY_LOCAL_STORAGE_BACKUP = 'vnpt_d1_data_store_v2';
 const LEGACY_TOKEN_KEY = 'vnpt_d1_api_token';
@@ -181,24 +182,63 @@ export const d1Client = {
     }
   },
 
+  // "Lưu đăng nhập": token + user lưu localStorage (phiên 30 ngày);
+  // không tích thì sessionStorage (đóng trình duyệt là hết phiên).
+  // Không lưu mật khẩu ở trình duyệt.
   getAuthToken(): string {
     try {
-      return sessionStorage.getItem(AUTH_TOKEN_KEY) || '';
+      return sessionStorage.getItem(AUTH_TOKEN_KEY) || localStorage.getItem(AUTH_TOKEN_KEY) || '';
     } catch {
       return '';
     }
   },
 
-  setAuthToken(token: string) {
+  setAuthToken(token: string, remember = false) {
     try {
-      if (token) sessionStorage.setItem(AUTH_TOKEN_KEY, token);
-      else sessionStorage.removeItem(AUTH_TOKEN_KEY);
+      sessionStorage.removeItem(AUTH_TOKEN_KEY);
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      if (token) (remember ? localStorage : sessionStorage).setItem(AUTH_TOKEN_KEY, token);
     } catch {}
   },
 
   clearAuthToken() {
     try {
       sessionStorage.removeItem(AUTH_TOKEN_KEY);
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+    } catch {}
+  },
+
+  getStoredUserJson(): string | null {
+    try {
+      return sessionStorage.getItem(AUTH_USER_KEY) || localStorage.getItem(AUTH_USER_KEY);
+    } catch {
+      return null;
+    }
+  },
+
+  setStoredUser(user: unknown, remember = false) {
+    try {
+      sessionStorage.removeItem(AUTH_USER_KEY);
+      localStorage.removeItem(AUTH_USER_KEY);
+      (remember ? localStorage : sessionStorage).setItem(AUTH_USER_KEY, JSON.stringify(user));
+    } catch {}
+  },
+
+  // Cập nhật user đã lưu vào đúng nơi đang lưu (local/session).
+  updateStoredUser(user: unknown) {
+    try {
+      if (localStorage.getItem(AUTH_USER_KEY)) {
+        localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
+      } else {
+        sessionStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
+      }
+    } catch {}
+  },
+
+  clearStoredUser() {
+    try {
+      sessionStorage.removeItem(AUTH_USER_KEY);
+      localStorage.removeItem(AUTH_USER_KEY);
     } catch {}
   },
 

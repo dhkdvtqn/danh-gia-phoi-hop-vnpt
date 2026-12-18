@@ -36,7 +36,7 @@ interface AppContextType {
     workerUrl: string;
     lastSyncTime: string;
   };
-  login: (username: string, password: string) => Promise<{ success: boolean; error?: string }>;
+  login: (username: string, password: string, remember?: boolean) => Promise<{ success: boolean; error?: string }>;
   logout: () => void;
   changePassword: (oldPwd: string, newPwd: string) => Promise<{ success: boolean; message: string }>;
   updateAvatar: (avatarUrl: string) => Promise<boolean>;
@@ -110,7 +110,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // Keep current user updated
       const savedId = currentUser?.id || (() => {
         try {
-          return JSON.parse(sessionStorage.getItem('vnpt_auth_user') || 'null')?.id;
+          return JSON.parse(d1Client.getStoredUserJson() || 'null')?.id;
         } catch {
           return null;
         }
@@ -121,7 +121,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const cleanUser = { ...freshUser };
           delete cleanUser.passwordHash;
           setCurrentUser(cleanUser);
-          sessionStorage.setItem('vnpt_auth_user', JSON.stringify(cleanUser));
+          d1Client.updateStoredUser(cleanUser);
         }
       }
 
@@ -149,7 +149,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // trong sessionStorage). Chưa đăng nhập thì để màn hình đăng nhập, không
   // tải dữ liệu nghiệp vụ trước.
   useEffect(() => {
-    const savedUserJson = sessionStorage.getItem('vnpt_auth_user');
+    const savedUserJson = d1Client.getStoredUserJson();
     const token = d1Client.getAuthToken();
     if (!token || !savedUserJson) {
       setIsLoading(false);
@@ -166,14 +166,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       console.warn('Không đồng bộ được dữ liệu khi khởi tạo:', err.message);
       if (String(err.message || '').includes('Phiên đăng nhập đã hết hạn')) {
         setCurrentUser(null);
-        sessionStorage.removeItem('vnpt_auth_user');
+        d1Client.clearStoredUser();
         d1Client.clearAuthToken();
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const login = async (username: string, password: string): Promise<{ success: boolean; error?: string }> => {
+  const login = async (username: string, password: string, remember = false): Promise<{ success: boolean; error?: string }> => {
     const workerUrl = d1Client.getStoredWorkerUrl();
     if (!workerUrl) {
       return {
@@ -187,7 +187,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const res = await fetch(d1Client.buildUrl('/api/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: username.trim(), password }),
+        body: JSON.stringify({ username: username.trim(), password, remember }),
       });
       data = await res.json().catch(() => null);
       if (!res.ok || !data?.success || !data?.user || !data?.token) {
@@ -206,16 +206,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const cleanUser = { ...data.user };
     delete cleanUser.passwordHash;
-    d1Client.setAuthToken(data.token);
+    d1Client.setAuthToken(data.token, remember);
     setCurrentUser(cleanUser);
-    sessionStorage.setItem('vnpt_auth_user', JSON.stringify(cleanUser));
+    d1Client.setStoredUser(cleanUser, remember);
     await refreshData().catch(() => {});
     return { success: true };
   };
 
   const logout = () => {
     setCurrentUser(null);
-    sessionStorage.removeItem('vnpt_auth_user');
+    d1Client.clearStoredUser();
     d1Client.clearAuthToken();
   };
 
@@ -226,7 +226,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const updatedUser: User = { ...currentUser, mustChangePassword: false };
       delete updatedUser.passwordHash;
       setCurrentUser(updatedUser);
-      sessionStorage.setItem('vnpt_auth_user', JSON.stringify(updatedUser));
+      d1Client.updateStoredUser(updatedUser);
       await refreshData();
     }
     return res;
@@ -239,7 +239,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const updated = { ...currentUser, avatarUrl };
     delete updated.passwordHash;
     setCurrentUser(updated);
-    sessionStorage.setItem('vnpt_auth_user', JSON.stringify(updated));
+    d1Client.updateStoredUser(updated);
     await refreshData();
     return true;
   };

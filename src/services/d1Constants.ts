@@ -173,6 +173,7 @@ export const CLOUDFLARE_WORKER_CODE = `/**
 // ---------------------------------------------------------------------------
 const DEFAULT_PASSWORD = 'Vnpt@2026';
 const JWT_TTL_SECONDS = 12 * 60 * 60; // 12 giờ
+const JWT_REMEMBER_TTL_SECONDS = 30 * 24 * 60 * 60; // "Lưu đăng nhập": 30 ngày
 
 const textEncoder = new TextEncoder();
 
@@ -264,7 +265,7 @@ async function importHmacKey(secret) {
   );
 }
 
-async function signJwt(env, db, user) {
+async function signJwt(env, db, user, ttlSeconds) {
   const secret = await getAuthSecret(env, db);
   const now = Math.floor(Date.now() / 1000);
   const header = base64UrlEncode(textEncoder.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
@@ -273,7 +274,7 @@ async function signJwt(env, db, user) {
     username: user.username,
     role: user.role,
     iat: now,
-    exp: now + JWT_TTL_SECONDS,
+    exp: now + (ttlSeconds || JWT_TTL_SECONDS),
   })));
   const signingInput = header + '.' + payload;
   const key = await importHmacKey(secret);
@@ -417,7 +418,7 @@ export default {
         }
         await db.prepare("UPDATE users SET last_login_at = ? WHERE id = ?").bind(new Date().toISOString(), user.id).run();
 
-        const token = await signJwt(env, db, user);
+        const token = await signJwt(env, db, user, body.remember ? JWT_REMEMBER_TTL_SECONDS : JWT_TTL_SECONDS);
         const safeUser = {
           id: user.id,
           hrmCode: user.hrm_code,
