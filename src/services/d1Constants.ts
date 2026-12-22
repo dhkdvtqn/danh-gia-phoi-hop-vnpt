@@ -713,7 +713,7 @@ export default {
         return json({ success: true });
       }
 
-      if (pathname.startsWith('/api/users/reset-password') && method === 'POST') {
+      if (pathname === '/api/users/reset-password' && method === 'POST') {
         const { userId } = await request.json();
         await db.prepare("UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?")
           .bind(await hashPassword(DEFAULT_PASSWORD), userId).run();
